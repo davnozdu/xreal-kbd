@@ -22,6 +22,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <time.h>
@@ -287,6 +289,45 @@ static void imu_close(struct imu_handle *h) {
     memset(h, 0, sizeof(*h));
 }
 
+/* ------------------------------------------------------------------ remote (UDP 127.0.0.1:8770) */
+
+int kbd_rc_fd = -1;
+
+#define RC_LOCAL_PORT 8770
+#define RC_MAGIC 0x58524331u /* "XRC1" */
+
+/* our own socket when the app gave none; no SO_REUSEADDR: an app holding the port keeps it */
+static int rc_open_own(void) {
+    int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (s < 0) return -1;
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons(RC_LOCAL_PORT);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(s, (struct sockaddr *)&a, sizeof a) != 0) { close(s); return -1; }
+    fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK);
+    return s;
+}
+
+enum { RC_RIGHT = 0xFF03, RC_LEFT = 0xFF04, RC_UP = 0xFF05, RC_DOWN = 0xFF06 };
+
+/* one key event from the temple buttons or else the remote; D-pad / seek codes of the remote act as + / - */
+static int next_key(int kfd, int rfd, struct input_event *ev) {
+    while (read(kfd, ev, sizeof(*ev)) == (ssize_t)sizeof(*ev))
+        if (ev->type == EV_KEY) return 1;
+    struct { uint32_t magic; uint16_t code, value; } pkt;
+    while (rfd >= 0 && recv(rfd, &pkt, sizeof pkt, 0) == (ssize_t)sizeof pkt) {
+        if (ntohl(pkt.magic) != RC_MAGIC) continue;
+        memset(ev, 0, sizeof(*ev));
+        ev->type = EV_KEY;
+        ev->code = ntohs(pkt.code);
+        ev->value = ntohs(pkt.value);
+        return 1;   /* 0xFF03..0xFF06 = the remote's D-pad: see RC_* below */
+    }
+    return 0;
+}
+
 /* ------------------------------------------------------------------ dictation (xrealdict daemon) */
 
 #define DICT_CONF "/usrdata/opt/var/dictation.conf"
@@ -488,6 +529,19 @@ struct kbd_key {
     const char *insert;
     int action;
 };
+
+/* the remote's D-pad up / down: the key in the row above / below nearest to the current one's middle */
+static int row_move(const struct kbd_key *k, int count, int sel, int dir) {
+    int cx = k[sel].x + k[sel].w / 2, cy = k[sel].y;
+    int best = -1, best_dy = 0, best_dx = 0;
+    for (int i = 0; i < count; i++) {
+        int dy = (k[i].y - cy) * dir;
+        if (dy <= 0) continue;
+        int dx = abs(k[i].x + k[i].w / 2 - cx);
+        if (best < 0 || dy < best_dy || (dy == best_dy && dx < best_dx)) { best = i; best_dy = dy; best_dx = dx; }
+    }
+    return best < 0 ? sel : best;
+}
 
 static const char *const RU_R0[] = {"Й","Ц","У","К","Е","Н","Г","Ш","Щ","З","Х", NULL};
 static const char *const RU_R1[] = {"Ф","Ы","В","А","П","Р","О","Л","Д","Ж","Э", NULL};
@@ -718,8 +772,10 @@ int kbd_run_ex(struct osd *d, int kfd, const char *title, const char *ok_label, 
     int64_t vol_down_at = 0; /* + or - held: long press = dictation */
     int vol_code = 0, vol_long = 0, vol_sel0 = 0;
 
+    int own_rc = kbd_rc_fd < 0 ? rc_open_own() : -1;
+    int rfd = kbd_rc_fd >= 0 ? kbd_rc_fd : own_rc;
     struct input_event ev;
-    while (read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {}
+    while (next_key(kfd, rfd, &ev)) {}
 
     int result = 0;
     for (;;) {
@@ -732,8 +788,8 @@ int kbd_run_ex(struct osd *d, int kfd, const char *title, const char *ok_label, 
             dirty = 0;
         }
 
-        struct pollfd p = {.fd = kfd, .events = POLLIN};
-        (void)poll(&p, 1, 20);
+        struct pollfd p[2] = {{.fd = kfd, .events = POLLIN}, {.fd = rfd, .events = POLLIN}};
+        (void)poll(p, rfd >= 0 ? 2 : 1, 20);
 
         now = kbd_now_ms();
         int trigger = 0; /* 1=press sel, 2=cancel */
@@ -769,8 +825,7 @@ int kbd_run_ex(struct osd *d, int kfd, const char *title, const char *ok_label, 
             }
         }
 
-        while (read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
-            if (ev.type != EV_KEY) continue;
+        while (next_key(kfd, rfd, &ev)) {
             if (ev.code == KEY_CODE_ALT) {
                 if (ev.value == 1) alt_down_at = now;
                 else if (ev.value == 0 && alt_down_at) {
@@ -786,6 +841,14 @@ int kbd_run_ex(struct osd *d, int kfd, const char *title, const char *ok_label, 
                     if (now - mode_down_at < 600) trigger = 1;
                     mode_down_at = 0;
                 }
+            } else if ((ev.value == 1 || ev.value == 2) &&
+                       (ev.code == RC_RIGHT || ev.code == RC_LEFT || ev.code == RC_UP || ev.code == RC_DOWN)) {
+                /* the remote's D-pad: left / right = previous / next key, up / down = the row above / below */
+                aim_mode = 0;
+                if (ev.code == RC_RIGHT) sel = (sel + 1) % count;
+                else if (ev.code == RC_LEFT) sel = (sel - 1 + count) % count;
+                else sel = row_move(keys, count, sel, ev.code == RC_DOWN ? 1 : -1);
+                dirty = 1;
             } else if (ev.value == 1 && (ev.code == KEY_CODE_UP || ev.code == KEY_CODE_DOWN)) {
                 if (!vol_code) { vol_code = ev.code; vol_down_at = now; vol_long = 0; vol_sel0 = sel; }
                 aim_mode = 0;
@@ -861,5 +924,6 @@ int kbd_run_ex(struct osd *d, int kfd, const char *title, const char *ok_label, 
     imu_close(&imu);
     dict_close();
     kbd_flag(0);
+    if (own_rc >= 0) close(own_rc);
     return result;
 }
