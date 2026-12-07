@@ -419,6 +419,16 @@ static void dict_toggle(void) {
     else dict_start();
 }
 
+/* ------------------------------------------------------------------ "keyboard open" flag
+ * The launcher watches the temple buttons with EVIOCGKEY, which sees them even through our EVIOCGRAB; while this
+ * file names a live process it leaves + / - (DP zoom, volume), ALT and X alone. */
+#define KBD_ACTIVE_FLAG "/tmp/xreal_kbd.active"
+static void kbd_flag(int on) {
+    if (!on) { unlink(KBD_ACTIVE_FLAG); return; }
+    FILE *f = fopen(KBD_ACTIVE_FLAG, "w");
+    if (f) { fprintf(f, "%d\n", (int)getpid()); fclose(f); }
+}
+
 /* ------------------------------------------------------------------ settings & layouts */
 
 enum {
@@ -687,6 +697,7 @@ int kbd_run_ex(struct osd *d, int kfd, const char *title, const char *ok_label, 
     struct kbd_key keys[64];
     int layout = 0; /* start with EN */
     int mouse_on = kbd_airmouse_load();
+    kbd_flag(1);
     dict_open();
     int mic = g_dfd >= 0, hold_mode = dict_hold_mode();
     int count = build_keys(layout, mouse_on, mic, ok_label, keys, 64);
@@ -849,5 +860,6 @@ int kbd_run_ex(struct osd *d, int kfd, const char *title, const char *ok_label, 
 
     imu_close(&imu);
     dict_close();
+    kbd_flag(0);
     return result;
 }
