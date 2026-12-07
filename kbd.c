@@ -1,6 +1,10 @@
-/* On-screen EN / RU / 123 keyboard for XREAL One Pro glasses.
+/* On-screen EN / RU / UK / 123 keyboard for XREAL One Pro glasses - the one shared copy (repo xreal-kbd), used by
+ * xreal-plex (and the YouTube portal built from it), xreal-filemanager and xreal-launcher. Change it here only.
  * Dual control:
  *   - Hardware buttons: + / - moves selection, ALT or center presses key, ALT x2 cancels.
+ *   - Dictation (xrealdict daemon, socket @xrealdict): long press of + or - (>= 0.45 s) or the Mic key.
+ *     /usrdata/opt/var/dictation.conf mode=hold: talk while holding, release = recognize;
+ *     mode=toggle: one long press starts, the next one stops. The text is inserted at the end of the field.
  *   - AirMouse: uses /lib/libimu.so (temporarily resumes pilot if SIGSTOP'd, re-stops on
  *     close), with fallback to direct /dev/icm45600_* IIO if pilot is absent. */
 
@@ -13,11 +17,15 @@
 #include <linux/input.h>
 #include <poll.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 /* ------------------------------------------------------------------ IMU AirMouse */
@@ -279,6 +287,138 @@ static void imu_close(struct imu_handle *h) {
     memset(h, 0, sizeof(*h));
 }
 
+/* ------------------------------------------------------------------ dictation (xrealdict daemon) */
+
+#define DICT_CONF "/usrdata/opt/var/dictation.conf"
+#define DICT_LONG_MS 450
+
+enum { DS_OFF, DS_IDLE, DS_STARTING, DS_LISTENING, DS_RECOGNIZING };
+
+static int g_dfd = -1;
+static int g_dstate = DS_OFF;
+static char g_drx[16400];
+static int g_drx_n;
+static char g_dmsg[96];
+static int64_t g_dmsg_until;
+
+static int dict_hold_mode(void) { /* 1 = walkie-talkie (default), 0 = press / press */
+    FILE *f = fopen(DICT_CONF, "r");
+    int hold = 1;
+    char line[96];
+    while (f && fgets(line, sizeof line, f))
+        if (!strncmp(line, "mode=", 5)) hold = strncmp(line + 5, "toggle", 6) != 0;
+    if (f) fclose(f);
+    return hold;
+}
+
+static int dict_try_connect(void) {
+    struct sockaddr_un ad;
+    memset(&ad, 0, sizeof ad);
+    ad.sun_family = AF_UNIX;
+    memcpy(ad.sun_path + 1, "xrealdict", 9);
+    socklen_t al = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + 9);
+    int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (s < 0) return -1;
+    if (connect(s, (struct sockaddr *)&ad, al) != 0) { close(s); return -1; }
+    fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK);
+    return s;
+}
+
+static void dict_send(const char *line) {
+    if (g_dfd < 0) return;
+    char b[160];
+    int n = snprintf(b, sizeof b, "%s\n", line);
+    if (send(g_dfd, b, (size_t)n, MSG_NOSIGNAL) < 0) {}
+}
+
+/* keyboard opened: connect (start the daemon if needed) and open a session (warm mic / model per the settings) */
+static void dict_open(void) {
+    static const char *const bins[] = {"/usrdata/opt/bin/xrealdict", "/usrdata/opt/var/asr/xrealdict"};
+    g_dstate = DS_OFF;
+    g_drx_n = 0;
+    g_dfd = dict_try_connect();
+    for (int i = 0; g_dfd < 0 && i < 2; i++) {
+        if (access(bins[i], X_OK) != 0) continue;
+        pid_t pid = fork();
+        if (pid == 0) {
+            setsid();
+            if (fork() > 0) _exit(0);
+            int nul = open("/dev/null", O_RDWR), log = open("/tmp/xrealdict.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+            dup2(nul, 0);
+            dup2(log >= 0 ? log : nul, 1);
+            dup2(log >= 0 ? log : nul, 2);
+            execl(bins[i], bins[i], "daemon", (char *)NULL);
+            _exit(127);
+        }
+        if (pid > 0) waitpid(pid, NULL, 0);
+        for (int t = 0; t < 40 && g_dfd < 0; t++) { usleep(25000); g_dfd = dict_try_connect(); }
+        break;
+    }
+    if (g_dfd >= 0) { g_dstate = DS_IDLE; dict_send("open"); }
+}
+
+static void dict_close(void) {
+    if (g_dfd < 0) return;
+    if (g_dstate == DS_STARTING || g_dstate == DS_LISTENING) dict_send("cancel");
+    dict_send("close");
+    close(g_dfd);
+    g_dfd = -1;
+    g_dstate = DS_OFF;
+}
+
+static void dict_note(const char *msg, int64_t now) {
+    snprintf(g_dmsg, sizeof g_dmsg, "%s", msg);
+    g_dmsg_until = now + 2500;
+}
+
+/* append recognized text to the field (a space between, the tail kept if it does not fit) */
+static void dict_insert(char *buf, size_t cap, const char *text) {
+    if (!*text) return;
+    size_t n = strlen(buf), add = strlen(text);
+    if (n && buf[n - 1] != ' ' && n + 1 < cap) buf[n++] = ' ';
+    if (n + add >= cap) add = cap - 1 - n;
+    while (add && (((unsigned char)text[add]) & 0xC0) == 0x80) add--; /* whole UTF-8 characters */
+    memcpy(buf + n, text, add);
+    buf[n + add] = '\0';
+}
+
+/* reads the daemon's events; returns 1 when something on screen changed */
+static int dict_poll(char *buf, size_t cap, int64_t now) {
+    if (g_dfd < 0) return 0;
+    int changed = 0;
+    for (;;) {
+        ssize_t r = recv(g_dfd, g_drx + g_drx_n, sizeof g_drx - 1 - (size_t)g_drx_n, 0);
+        if (r == 0) { close(g_dfd); g_dfd = -1; g_dstate = DS_OFF; return 1; }
+        if (r < 0) break;
+        g_drx_n += (int)r;
+        char *nl;
+        while ((nl = memchr(g_drx, '\n', (size_t)g_drx_n))) {
+            *nl = '\0';
+            const char *l = g_drx;
+            if (!strcmp(l, "state starting") || !strcmp(l, "state loading")) g_dstate = DS_STARTING;
+            else if (!strcmp(l, "state listening")) g_dstate = DS_LISTENING;
+            else if (!strcmp(l, "state recognizing")) g_dstate = DS_RECOGNIZING;
+            else if (!strcmp(l, "state idle")) g_dstate = DS_IDLE;
+            else if (!strncmp(l, "text", 4)) { dict_insert(buf, cap, l[4] ? l + 5 : ""); if (!l[4] || !l[5]) dict_note("Nothing recognized", now); }
+            else if (!strncmp(l, "error ", 6)) dict_note(l + 6, now);
+            changed = 1;
+            int used = (int)(nl - g_drx) + 1;
+            memmove(g_drx, nl + 1, (size_t)(g_drx_n - used));
+            g_drx_n -= used;
+        }
+        if (g_drx_n >= (int)sizeof g_drx - 1) g_drx_n = 0;
+    }
+    if (g_dmsg[0] && now > g_dmsg_until) { g_dmsg[0] = '\0'; changed = 1; }
+    return changed;
+}
+
+static void dict_start(void) { if (g_dstate == DS_IDLE) { dict_send("start"); g_dstate = DS_STARTING; } }
+static void dict_stop(void) { if (g_dstate == DS_STARTING || g_dstate == DS_LISTENING) dict_send("stop"); }
+static void dict_toggle(void) {
+    if (g_dstate == DS_STARTING || g_dstate == DS_LISTENING) dict_stop();
+    else dict_start();
+}
+
 /* ------------------------------------------------------------------ settings & layouts */
 
 enum {
@@ -290,6 +430,7 @@ enum {
     ACT_CLEAR,
     ACT_SEARCH,
     ACT_CANCEL,
+    ACT_MIC,
 };
 
 #define PORTAL_CONF "/usrdata/opt/var/portal.conf"
@@ -342,6 +483,10 @@ static const char *const RU_R0[] = {"Й","Ц","У","К","Е","Н","Г","Ш","Щ"
 static const char *const RU_R1[] = {"Ф","Ы","В","А","П","Р","О","Л","Д","Ж","Э", NULL};
 static const char *const RU_R2[] = {"Я","Ч","С","М","И","Т","Ь","Б","Ю","Ъ","Ё", NULL};
 
+static const char *const UK_R0[] = {"Й","Ц","У","К","Е","Н","Г","Ш","Щ","З","Х","Ї", NULL};
+static const char *const UK_R1[] = {"Ф","І","В","А","П","Р","О","Л","Д","Ж","Є", NULL};
+static const char *const UK_R2[] = {"Я","Ч","С","М","И","Т","Ь","Б","Ю","Ґ","'", NULL};
+
 static const char *const EN_R0[] = {"Q","W","E","R","T","Y","U","I","O","P", NULL};
 static const char *const EN_R1[] = {"A","S","D","F","G","H","J","K","L", NULL};
 static const char *const EN_R2[] = {"Z","X","C","V","B","N","M", NULL};
@@ -356,18 +501,20 @@ static int count_row(const char *const *r) {
     return n;
 }
 
-static int build_keys(int layout, int mouse_on, struct kbd_key *keys, int max_keys) {
+#define KBD_LAYOUTS 4 /* EN, RU, UK, 123 */
+static const char *const LAYOUT_NAMES[KBD_LAYOUTS] = {"EN", "RU", "UK", "123"};
+
+static int build_keys(int layout, int mouse_on, int mic, const char *ok_label, struct kbd_key *keys, int max_keys) {
     const char *const *rows[3];
-    const char *lang_label;
+    const char *lang_label = LAYOUT_NAMES[(layout + 1) % KBD_LAYOUTS];
     if (layout == 0) {
         rows[0] = EN_R0; rows[1] = EN_R1; rows[2] = EN_R2;
-        lang_label = "RU";
     } else if (layout == 1) {
         rows[0] = RU_R0; rows[1] = RU_R1; rows[2] = RU_R2;
-        lang_label = "123";
+    } else if (layout == 2) {
+        rows[0] = UK_R0; rows[1] = UK_R1; rows[2] = UK_R2;
     } else {
         rows[0] = NUM_R0; rows[1] = NUM_R1; rows[2] = NUM_R2;
-        lang_label = "EN";
     }
 
     int n = 0;
@@ -394,14 +541,19 @@ static int build_keys(int layout, int mouse_on, struct kbd_key *keys, int max_ke
 
     struct { const char *lbl; int w; int act; } acts[] = {
         { lang_label,                          120, ACT_LANG },
-        { mouse_on ? "Mouse:ON" : "Mouse:OFF", 240, ACT_MOUSE },
-        { "Space",                             280, ACT_SPACE },
-        { "Del",                               180, ACT_BACKSPACE },
-        { "Clear",                             180, ACT_CLEAR },
-        { "Search",                            240, ACT_SEARCH },
+        { mouse_on ? "Mouse:ON" : "Mouse:OFF", 230, ACT_MOUSE },
+        { "Mic",                               130, ACT_MIC },
+        { "Space",                             240, ACT_SPACE },
+        { "Del",                               150, ACT_BACKSPACE },
+        { "Clear",                             170, ACT_CLEAR },
+        { ok_label,                            230, ACT_SEARCH },
         { "Cancel",                            190, ACT_CANCEL },
     };
     int acnt = (int)(sizeof(acts) / sizeof(acts[0]));
+    if (!mic) { /* no dictation installed: no Mic key */
+        for (int i = 2; i < acnt - 1; i++) acts[i] = acts[i + 1];
+        acnt--;
+    }
     int total_w = (acnt - 1) * gap;
     for (int i = 0; i < acnt; i++) total_w += acts[i].w;
     int x = (OSD_WIDTH - total_w) / 2;
@@ -425,19 +577,40 @@ static int utf8_chars(const char *s) {
     return n;
 }
 
-static void draw_kbd(struct osd *d, const char *text, const struct kbd_key *keys, int count,
+/* the last `max` characters of a UTF-8 string */
+static const char *utf8_tail(const char *s, int max) {
+    int n = utf8_chars(s);
+    while (n > max && *s) {
+        s++;
+        while ((((unsigned char)*s) & 0xC0) == 0x80) s++;
+        n--;
+    }
+    return s;
+}
+
+static void draw_kbd(struct osd *d, const char *title, const char *text, const struct kbd_key *keys, int count,
                      int sel, int layout, int aim_mode, int cx, int cy) {
     osd_box(d, 0, 0, OSD_WIDTH, OSD_HEIGHT, 12, 15, 22);
 
-    const char *lname = layout == 0 ? "EN" : layout == 1 ? "RU" : "123";
     char hdr[96];
-    snprintf(hdr, sizeof(hdr), "Search  [%s]  %s", lname, aim_mode ? "· AirMouse" : "· Buttons");
+    snprintf(hdr, sizeof(hdr), "%s  [%s]  %s", title, LAYOUT_NAMES[layout], aim_mode ? "· AirMouse" : "· Buttons");
     osd_text(d, 160, 82, hdr, 3, 48);
+    /* dictation status, top right */
+    const char *ds = g_dmsg[0] ? g_dmsg : g_dstate == DS_STARTING ? "Mic starting..." : g_dstate == DS_LISTENING ? "Listening..."
+                   : g_dstate == DS_RECOGNIZING ? "Recognizing..." : "";
+    if (*ds) {
+        int rec = g_dstate == DS_LISTENING && !g_dmsg[0];
+        int w = utf8_chars(ds) * 16 + 60;
+        if (w > 760) w = 760;
+        osd_box(d, OSD_WIDTH - 160 - w, 70, w, 60, rec ? 150 : 40, rec ? 30 : 52, rec ? 36 : 80);
+        if (rec) osd_box(d, OSD_WIDTH - 160 - w + 18, 92, 16, 16, 255, 90, 90);
+        osd_text(d, OSD_WIDTH - 160 - w + 44, 84, ds, 2, 44);
+    }
 
     osd_box(d, 160, 154, OSD_WIDTH - 320, 112, 24, 30, 44);
     osd_box(d, 160, 262, OSD_WIDTH - 320, 4, 66, 140, 250);
-    char shown[180];
-    snprintf(shown, sizeof(shown), "%s_", text);
+    char shown[1100];
+    snprintf(shown, sizeof(shown), "%s_", utf8_tail(text, 55));
     osd_text(d, 196, 186, shown, 3, 56);
 
     for (int i = 0; i < count; i++) {
@@ -461,10 +634,18 @@ static void draw_kbd(struct osd *d, const char *text, const struct kbd_key *keys
         int tx = k->x + (k->w - tw) / 2;
         int ty = k->y + (k->h - th) / 2;
         if (tx < k->x + 6) tx = k->x + 6;
-        osd_text(d, tx, ty, k->label, scale, 16);
+        if (!strcmp(k->label, "Ґ")) { /* not in every app's font: Г with the upturn drawn */
+            osd_text(d, tx, ty, "Г", scale, 16);
+            osd_box(d, tx + 6 * scale, ty + 1 * scale, scale, 3 * scale, 255, 255, 255);
+        } else {
+            osd_text(d, tx, ty, k->label, scale, 16);
+        }
+        if (k->action == ACT_MIC && (g_dstate == DS_LISTENING || g_dstate == DS_STARTING))
+            osd_box(d, k->x + 8, k->y + 8, 14, 14, 255, 90, 90);
     }
 
-    osd_text(d, 160, 950, "Head (AirMouse) or +/-: move   ALT / Center: press   ALT x2: cancel", 2, 90);
+    osd_text(d, 160, 950, g_dfd >= 0 ? "AirMouse or +/-: move   ALT / Center: press   ALT x2: cancel   hold +/-: dictate"
+                                    : "Head (AirMouse) or +/-: move   ALT / Center: press   ALT x2: cancel", 2, 96);
 
     if (aim_mode) {
         osd_box(d, cx - 18, cy - 2, 36, 4, 255, 225, 70);
@@ -491,7 +672,11 @@ static void utf8_backspace(char *buf) {
 }
 
 int kbd_run(struct osd *d, int kfd, char *out, size_t out_size) {
-    char buf[128] = "";
+    return kbd_run_ex(d, kfd, "Search", "Search", out, out_size);
+}
+
+int kbd_run_ex(struct osd *d, int kfd, const char *title, const char *ok_label, char *out, size_t out_size) {
+    char buf[1024] = "";
     if (out && out[0]) {
         size_t n = strlen(out);
         if (n >= sizeof(buf)) n = sizeof(buf) - 1;
@@ -502,7 +687,9 @@ int kbd_run(struct osd *d, int kfd, char *out, size_t out_size) {
     struct kbd_key keys[64];
     int layout = 0; /* start with EN */
     int mouse_on = kbd_airmouse_load();
-    int count = build_keys(layout, mouse_on, keys, 64);
+    dict_open();
+    int mic = g_dfd >= 0, hold_mode = dict_hold_mode();
+    int count = build_keys(layout, mouse_on, mic, ok_label, keys, 64);
     int sel = 0;
 
     struct imu_handle imu;
@@ -517,6 +704,8 @@ int kbd_run(struct osd *d, int kfd, char *out, size_t out_size) {
 
     int64_t alt_down_at = 0, alt_deadline = 0, mode_down_at = 0;
     int alt_taps = 0;
+    int64_t vol_down_at = 0; /* + or - held: long press = dictation */
+    int vol_code = 0, vol_long = 0, vol_sel0 = 0;
 
     struct input_event ev;
     while (read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {}
@@ -525,7 +714,7 @@ int kbd_run(struct osd *d, int kfd, char *out, size_t out_size) {
     for (;;) {
         int64_t now = kbd_now_ms();
         if (dirty && (now - last_draw >= 30 || last_draw == 0)) {
-            draw_kbd(d, buf, keys, count, sel, layout, aim_mode, (int)cx, (int)cy);
+            draw_kbd(d, title, buf, keys, count, sel, layout, aim_mode, (int)cx, (int)cy);
             last_draw = now;
             last_cx = (int)cx;
             last_cy = (int)cy;
@@ -537,6 +726,14 @@ int kbd_run(struct osd *d, int kfd, char *out, size_t out_size) {
 
         now = kbd_now_ms();
         int trigger = 0; /* 1=press sel, 2=cancel */
+        if (dict_poll(buf, sizeof buf, now)) dirty = 1;
+        if (vol_code && !vol_long && mic && now - vol_down_at >= DICT_LONG_MS) {
+            vol_long = 1;
+            sel = vol_sel0; /* the long press does not move the selection */
+            if (hold_mode) dict_start();
+            else dict_toggle();
+            dirty = 1;
+        }
 
         if (imu.active) {
             double dx = g_dx, dy = g_dy;
@@ -578,14 +775,15 @@ int kbd_run(struct osd *d, int kfd, char *out, size_t out_size) {
                     if (now - mode_down_at < 600) trigger = 1;
                     mode_down_at = 0;
                 }
-            } else if (ev.value == 1 && ev.code == KEY_CODE_UP) {
+            } else if (ev.value == 1 && (ev.code == KEY_CODE_UP || ev.code == KEY_CODE_DOWN)) {
+                if (!vol_code) { vol_code = ev.code; vol_down_at = now; vol_long = 0; vol_sel0 = sel; }
                 aim_mode = 0;
-                sel = (sel + 1) % count;
+                sel = ev.code == KEY_CODE_UP ? (sel + 1) % count : (sel - 1 + count) % count;
                 dirty = 1;
-            } else if (ev.value == 1 && ev.code == KEY_CODE_DOWN) {
-                aim_mode = 0;
-                sel = (sel - 1 + count) % count;
-                dirty = 1;
+            } else if (ev.value == 0 && ev.code == vol_code) {
+                if (vol_long && hold_mode) dict_stop();
+                vol_code = 0;
+                vol_long = 0;
             }
         }
 
@@ -609,12 +807,15 @@ int kbd_run(struct osd *d, int kfd, char *out, size_t out_size) {
             } else if (k->action == ACT_BACKSPACE) {
                 utf8_backspace(buf);
                 dirty = 1;
+            } else if (k->action == ACT_MIC) {
+                dict_toggle();
+                dirty = 1;
             } else if (k->action == ACT_CLEAR) {
                 buf[0] = '\0';
                 dirty = 1;
             } else if (k->action == ACT_LANG) {
-                layout = (layout + 1) % 3;
-                count = build_keys(layout, mouse_on, keys, 64);
+                layout = (layout + 1) % KBD_LAYOUTS;
+                count = build_keys(layout, mouse_on, mic, ok_label, keys, 64);
                 if (sel >= count) sel = count - 1;
                 dirty = 1;
             } else if (k->action == ACT_MOUSE) {
@@ -627,7 +828,7 @@ int kbd_run(struct osd *d, int kfd, char *out, size_t out_size) {
                     imu_close(&imu);
                     aim_mode = 0;
                 }
-                count = build_keys(layout, mouse_on, keys, 64);
+                count = build_keys(layout, mouse_on, mic, ok_label, keys, 64);
                 if (sel >= count) sel = count - 1;
                 dirty = 1;
             } else if (k->action == ACT_SEARCH) {
@@ -647,5 +848,6 @@ int kbd_run(struct osd *d, int kfd, char *out, size_t out_size) {
     }
 
     imu_close(&imu);
+    dict_close();
     return result;
 }
